@@ -9,3 +9,18 @@ PreprocessedDataset/
 preprocessed_cache/ 
 coco2017/
 SkinDiseaseDataset/
+*.zip
+# Android
+android/**/build/
+android/.gradle/
+android/local.properties
+*.aab
+
+# IDE
+.idea/
+*.iml
+
+# Other
+node_modules/
+dataset/
+*.zip

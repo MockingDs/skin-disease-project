@@ -1,0 +1,17 @@
+{
+  "itching": 1,
+  "redness": 2,
+  "burning": 3,
+  "pain": 4,
+  "scaling": 5,
+  "swelling": 6,
+  "blisters": 7,
+  "dry": 8,
+  "crusting": 9,
+  "slight": 10,
+  "mid": 11,
+  "severe": 12,
+  "night": 13,
+  "day": 14,
+  "noon": 15
+}

@@ -1,0 +1,26 @@
+<resources>
+    <!-- Primary -->
+    <color name="primary">#14B8A6</color> <!-- Teal -->
+    <color name="primary_dark">#0F766E</color>
+    <color name="primary_light">#99F6E4</color>
+    <color name="secondary">#22C55E</color>
+    <color name="accent">#FB7185</color>
+
+    <!-- Background -->
+    <color name="background_gradient_start">#0B1E26</color>
+    <color name="background_gradient_mid">#12343B</color>
+    <color name="background_gradient_end">#1C4A52</color>
+
+    <!-- UI -->
+    <color name="card_bg">#12343B</color>
+    <color name="input_bg">#1C4A52</color>
+    <color name="result_bg">#0B1E26</color>
+    <color name="result_text">#CCFBF1</color>
+
+    <!-- Text -->
+    <color name="white">#FFFFFF</color>
+    <color name="white_70">#B3FFFFFF</color>
+    <color name="white_50">#80FFFFFF</color>
+    <color name="white_20">#33FFFFFF</color>
+
+</resources>
