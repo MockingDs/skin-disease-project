@@ -1,0 +1,517 @@
+// MainActivity.java
+package com.example.skindisease;
+
+import android.Manifest;
+import android.animation.ArgbEvaluator;
+import android.animation.ValueAnimator;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.provider.MediaStore;
+import android.util.Log;
+import android.view.View;
+import android.view.animation.AnimationUtils;
+import android.widget.*;
+import androidx.annotation.NonNull;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+import androidx.gridlayout.widget.GridLayout;
+
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.checkbox.MaterialCheckBox;
+import com.google.android.material.progressindicator.LinearProgressIndicator;
+import com.google.android.material.textfield.TextInputEditText;
+
+import org.json.JSONObject;
+import org.pytorch.IValue;
+import org.pytorch.LiteModuleLoader;   // ← .ptl loader
+import org.pytorch.Module;
+import org.pytorch.Tensor;
+import org.pytorch.torchvision.TensorImageUtils;
+
+import com.facebook.soloader.SoLoader;
+
+import java.io.*;
+import java.util.*;
+
+public class MainActivity extends AppCompatActivity {
+
+    // ─── Request codes ────────────────────────────────────────────────────────
+    private static final int CAMERA_REQUEST     = 100;
+    private static final int GALLERY_REQUEST    = 200;
+    private static final int PERMISSION_REQUEST = 300;
+
+    // ─── UI ──────────────────────────────────────────────────────────────────
+    private ImageView           imageView;
+    private TextView            resultText, titleText;
+    private MaterialCardView    resultCard;
+    private FrameLayout         loadingOverlay;
+    private LinearLayout        confidenceContainer;
+    private GridLayout          symptomContainer;
+    private MaterialCheckBox    cbNoSymptoms;
+    private TextInputEditText   etOtherSymptoms;
+    private ArrayList<MaterialCheckBox> checkBoxList = new ArrayList<>();
+
+    // ─── Models ──────────────────────────────────────────────────────────────
+    /**
+     * skinBinaryModule  → "skin_binary.ptl"
+     *   Input : image tensor (1,3,224,224)
+     *   Output: 2-class logits  [non-skin, skin]
+     *
+     * multimodalModule  → "skin_model_mobile.ptl"
+     *   Inputs: image tensor (1,3,224,224)  +  text token tensor (1,T) long
+     *   Output: num_classes logits
+     */
+    private Module skinBinaryModule;
+    private Module multimodalModule;
+
+    // ─── Vocab & data ────────────────────────────────────────────────────────
+    private HashMap<String, Integer> vocab = new HashMap<>();
+    private Bitmap bitmap;
+
+    // Must match label_encoder.classes_ order used during Python training
+    private final String[] DISEASE_CLASSES = {
+            "Atopic Dermatitis", "Eczema", "Fungal Infection",
+            "Healthy", "Psoriasis", "Seborrheic Keratoses", "Viral Infection"
+    };
+
+    private final String[] SYMPTOM_OPTIONS = {
+            "Itching", "Redness", "Burning", "Pain", "Scaling",
+            "Swelling", "Blisters", "Dry Skin", "Crusting"
+    };
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Lifecycle
+    // ─────────────────────────────────────────────────────────────────────────
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+
+        initViews();
+        setupAnimations();
+        generateSymptomCheckboxes();
+        checkPermissions();
+        loadModels();
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // UI setup
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private void initViews() {
+        imageView           = findViewById(R.id.imageView);
+        resultText          = findViewById(R.id.resultText);
+        resultCard          = findViewById(R.id.resultCard);
+        loadingOverlay      = findViewById(R.id.loadingOverlay);
+        confidenceContainer = findViewById(R.id.confidenceContainer);
+        titleText           = findViewById(R.id.titleText);
+        symptomContainer    = findViewById(R.id.symptomContainer);
+        cbNoSymptoms        = findViewById(R.id.cbNoSymptoms);
+        etOtherSymptoms     = findViewById(R.id.etOtherSymptoms);
+
+        MaterialButton btnCamera  = findViewById(R.id.btnCamera);
+        MaterialButton btnGallery = findViewById(R.id.btnGallery);
+        MaterialButton btnPredict = findViewById(R.id.btnPredict);
+
+        btnCamera.setOnClickListener(v -> openCamera());
+        btnGallery.setOnClickListener(v -> openGallery());
+        btnPredict.setOnClickListener(v -> predictWithAnimation());
+
+        cbNoSymptoms.setOnCheckedChangeListener((btn, checked) -> {
+            for (MaterialCheckBox cb : checkBoxList) {
+                cb.setEnabled(!checked);
+                if (checked) cb.setChecked(false);
+            }
+        });
+    }
+
+    private void setupAnimations() {
+        GradientDrawable gradient = new GradientDrawable();
+        gradient.setShape(GradientDrawable.RECTANGLE);
+        gradient.setColors(new int[]{
+                getColor(R.color.background_gradient_start),
+                getColor(R.color.background_gradient_mid),
+                getColor(R.color.background_gradient_end)
+        });
+        gradient.setGradientType(GradientDrawable.LINEAR_GRADIENT);
+        gradient.setOrientation(GradientDrawable.Orientation.TL_BR);
+        findViewById(R.id.gradientBackground).setBackground(gradient);
+        titleText.startAnimation(AnimationUtils.loadAnimation(this, R.anim.slide_up));
+    }
+
+    private void generateSymptomCheckboxes() {
+        symptomContainer.removeAllViews();
+        checkBoxList.clear();
+
+        for (String symptom : SYMPTOM_OPTIONS) {
+            MaterialCheckBox cb = new MaterialCheckBox(this);
+            cb.setText(symptom);
+            cb.setTextColor(getColor(R.color.white));
+            cb.setTextSize(14);
+
+            GridLayout.LayoutParams params = new GridLayout.LayoutParams();
+            params.width      = 0;
+            params.height     = GridLayout.LayoutParams.WRAP_CONTENT;
+            params.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+            params.setMargins(8, 8, 8, 8);
+            cb.setLayoutParams(params);
+
+            symptomContainer.addView(cb);
+            checkBoxList.add(cb);
+        }
+    }
+
+    private void checkPermissions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                        != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(
+                    this, new String[]{Manifest.permission.CAMERA}, PERMISSION_REQUEST);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Model loading
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private void loadModels() {
+        try {
+            SoLoader.init(this, false);
+
+            Log.d("MODEL_LOAD", "Loading skin_binary...");
+            skinBinaryModule = LiteModuleLoader.load(assetFilePath(this, "skin_binary.ptl"));
+
+            Log.d("MODEL_LOAD", "Loading multimodal...");
+            multimodalModule = LiteModuleLoader.load(assetFilePath(this, "skin_model_mobile.ptl"));
+
+            Log.d("MODEL_LOAD", "Loading vocab...");
+            loadVocab();
+
+            Log.d("MODEL_LOAD", "ALL MODELS LOADED ✅");
+
+            Toast.makeText(this, "Models loaded ✓", Toast.LENGTH_SHORT).show();
+
+        } catch (Exception e) {
+            Log.e("MODEL_LOAD", "FAILED ❌", e);
+        }
+    }
+
+    private void loadVocab() {
+        try (InputStream is = getAssets().open("vocab.json")) {
+            BufferedReader reader = new BufferedReader(new InputStreamReader(is));
+            StringBuilder  sb     = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) sb.append(line);
+
+            JSONObject json = new JSONObject(sb.toString());
+            Iterator<String> keys = json.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                vocab.put(k, json.getInt(k));
+            }
+        } catch (Exception e) {
+            Log.e("VOCAB", "Failed to load vocab.json", e);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Camera / Gallery
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private void openCamera() {
+        Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+        if (intent.resolveActivity(getPackageManager()) != null)
+            startActivityForResult(intent, CAMERA_REQUEST);
+    }
+
+    private void openGallery() {
+        startActivityForResult(
+                new Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI),
+                GALLERY_REQUEST);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        try {
+            if (resultCode != RESULT_OK || data == null) return;
+
+            if (requestCode == CAMERA_REQUEST) {
+                bitmap = (Bitmap) data.getExtras().get("data");
+            } else if (requestCode == GALLERY_REQUEST) {
+                bitmap = MediaStore.Images.Media.getBitmap(getContentResolver(), data.getData());
+            }
+
+            if (bitmap != null) {
+                imageView.setImageBitmap(bitmap);
+                imageView.startAnimation(AnimationUtils.loadAnimation(this, R.anim.fade_in));
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "Error loading image", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Prediction pipeline
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private void predictWithAnimation() {
+        if (bitmap == null) {
+            animateError("Please select an image first");
+            return;
+        }
+        if (skinBinaryModule == null || multimodalModule == null) {
+            animateError("Models not loaded yet");
+            return;
+        }
+
+        loadingOverlay.setVisibility(View.VISIBLE);
+        resultCard.setVisibility(View.GONE);
+
+        // Run on background thread so UI stays responsive
+        new Thread(() -> {
+            try {
+                runPrediction();
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    loadingOverlay.setVisibility(View.GONE);
+                    animateError("Prediction error: " + e.getMessage());
+                });
+            }
+        }).start();
+    }
+
+    private void runPrediction() {
+
+        // ── Step 1: skin / non-skin binary check ─────────────────────────────
+        if (!isSkinML(bitmap)) {
+            runOnUiThread(() -> {
+                loadingOverlay.setVisibility(View.GONE);
+                animateError("Please upload a clear skin image");
+            });
+            return;
+        }
+
+        // ── Step 2: build shared image tensor (resize once, reuse) ───────────
+        Bitmap resized     = Bitmap.createScaledBitmap(bitmap, 224, 224, true);
+        Tensor imageTensor = TensorImageUtils.bitmapToFloat32Tensor(
+                resized,
+                TensorImageUtils.TORCHVISION_NORM_MEAN_RGB,
+                TensorImageUtils.TORCHVISION_NORM_STD_RGB
+        );
+
+        // ── Step 3: build text token tensor from selected symptoms ───────────
+        Tensor textTensor = buildTextTensor();
+
+        // ── Step 4: run multimodal model (image + text → disease logits) ─────
+        //    The traced model expects exactly two positional inputs.
+        float[] logits = multimodalModule
+                .forward(IValue.from(imageTensor), IValue.from(textTensor))
+                .toTensor()
+                .getDataAsFloatArray();
+
+        float[] probabilities = softmax(logits);
+
+        // ── Step 5: display results on UI thread ─────────────────────────────
+        runOnUiThread(() -> {
+            loadingOverlay.setVisibility(View.GONE);
+            displayResults(probabilities);
+        });
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Skin binary check (separate lightweight model)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Returns true only if the binary skin classifier is ≥ 70 % confident
+     * the image contains skin.
+     *
+     * Model output: 2-class logits  →  index 0 = non-skin, index 1 = skin
+     */
+    private boolean isSkinML(Bitmap bmp) {
+        Bitmap resized = Bitmap.createScaledBitmap(bmp, 224, 224, true);
+        Tensor input   = TensorImageUtils.bitmapToFloat32Tensor(
+                resized,
+                TensorImageUtils.TORCHVISION_NORM_MEAN_RGB,
+                TensorImageUtils.TORCHVISION_NORM_STD_RGB
+        );
+
+        float[] scores = skinBinaryModule.forward(IValue.from(input))
+                .toTensor()
+                .getDataAsFloatArray();
+
+        // Softmax over 2 logits
+        float expNonSkin = (float) Math.exp(scores[0]);
+        float expSkin    = (float) Math.exp(scores[1]);
+        float skinProb   = expSkin / (expNonSkin + expSkin);
+
+        Log.d("SKIN_CHECK", String.format("skin=%.3f  non-skin=%.3f", skinProb, 1 - skinProb));
+        return skinProb >= 0.70f;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Text tensor builder
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Converts checked symptom checkboxes (+ free-text) into a long tensor
+     * matching the vocabulary used during Python training.
+     * Falls back to a single [0] token when no symptoms are provided —
+     * exactly as the Python dataset's text-dropout does.
+     */
+    private Tensor buildTextTensor() {
+        List<Long> tokens = new ArrayList<>();
+
+        if (!cbNoSymptoms.isChecked()) {
+            // Checked symptom chips
+            for (MaterialCheckBox cb : checkBoxList) {
+                if (cb.isChecked()) {
+                    String word = cb.getText().toString().toLowerCase(Locale.ROOT);
+                    tokens.add((long) vocab.getOrDefault(word, 0));
+                }
+            }
+
+            // Free-text field
+            String other = etOtherSymptoms.getText().toString()
+                    .toLowerCase(Locale.ROOT).trim();
+            if (!other.isEmpty()) {
+                for (String w : other.split("\\s+")) {
+                    tokens.add((long) vocab.getOrDefault(w, 0));
+                }
+            }
+        }
+
+        // Empty → padding token (model trained to ignore this)
+        if (tokens.isEmpty()) tokens.add(0L);
+
+        long[] data  = new long[tokens.size()];
+        for (int i = 0; i < tokens.size(); i++) data[i] = tokens.get(i);
+
+        return Tensor.fromBlob(data, new long[]{1, data.length});
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Result display
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private void displayResults(float[] probabilities) {
+
+        // Pick top-3 indices
+        float[] copy = probabilities.clone();
+        int[]   top  = new int[3];
+        for (int i = 0; i < 3; i++) {
+            int best = 0;
+            for (int j = 1; j < copy.length; j++)
+                if (copy[j] > copy[best]) best = j;
+            top[i]    = best;
+            copy[best] = -1f;
+        }
+
+        // Build summary text
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < top.length; i++) {
+            sb.append(i + 1).append(". ")
+                    .append(DISEASE_CLASSES[top[i]])
+                    .append("  (")
+                    .append(String.format(Locale.ROOT, "%.1f", probabilities[top[i]] * 100))
+                    .append("%)\n");
+        }
+        resultText.setText(sb.toString().trim());
+
+        resultCard.setVisibility(View.VISIBLE);
+        resultCard.startAnimation(AnimationUtils.loadAnimation(this, R.anim.slide_up));
+
+        // Confidence bars
+        confidenceContainer.removeAllViews();
+        confidenceContainer.setVisibility(View.VISIBLE);
+
+        for (int i = 0; i < top.length; i++) {
+            View barView = getLayoutInflater().inflate(R.layout.item_confidence_bar, null);
+
+            TextView             label    = barView.findViewById(R.id.confidenceLabel);
+            LinearProgressIndicator bar   = barView.findViewById(R.id.confidenceProgress);
+            TextView             percent  = barView.findViewById(R.id.confidencePercent);
+
+            label.setText(DISEASE_CLASSES[top[i]]);
+            bar.setProgress((int)(probabilities[top[i]] * 100));
+            percent.setText(String.format(Locale.ROOT, "%.1f%%", probabilities[top[i]] * 100));
+
+            confidenceContainer.addView(barView);
+        }
+
+        // Staggered fade-in for bars
+        for (int i = 0; i < confidenceContainer.getChildCount(); i++) {
+            View child = confidenceContainer.getChildAt(i);
+            child.setAlpha(0f);
+            child.animate().alpha(1f).setDuration(300).setStartDelay(i * 100L).start();
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Helpers
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private float[] softmax(float[] logits) {
+        float max = logits[0];
+        for (float v : logits) if (v > max) max = v;   // numerical stability
+
+        float sum  = 0f;
+        float[] ex = new float[logits.length];
+        for (int i = 0; i < logits.length; i++) {
+            ex[i] = (float) Math.exp(logits[i] - max);
+            sum  += ex[i];
+        }
+        for (int i = 0; i < ex.length; i++) ex[i] /= sum;
+        return ex;
+    }
+
+    private void animateError(String message) {
+        resultText.setText(message);
+        resultCard.setVisibility(View.VISIBLE);
+        resultCard.startAnimation(AnimationUtils.loadAnimation(this, R.anim.fade_in));
+
+        ValueAnimator anim = ValueAnimator.ofObject(
+                new ArgbEvaluator(),
+                getColor(R.color.result_bg),
+                getColor(R.color.accent));
+        anim.setDuration(500);
+        anim.addUpdateListener(a ->
+                resultCard.setCardBackgroundColor((int) a.getAnimatedValue()));
+        anim.start();
+
+        new Handler().postDelayed(
+                () -> resultCard.setCardBackgroundColor(getColor(R.color.result_bg)), 1000);
+    }
+
+    /** Copies an asset file to internal storage and returns its absolute path. */
+    public static String assetFilePath(Context ctx, String name) throws IOException {
+        File out = new File(ctx.getFilesDir(), name);
+        try (InputStream  is = ctx.getAssets().open(name);
+             OutputStream os = new FileOutputStream(out)) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = is.read(buf)) != -1) os.write(buf, 0, n);
+        }
+        return out.getAbsolutePath();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, @NonNull String[] perms,
+                                           @NonNull int[] results) {
+        super.onRequestPermissionsResult(req, perms, results);
+        if (req == PERMISSION_REQUEST && results.length > 0
+                && results[0] != PackageManager.PERMISSION_GRANTED)
+            Toast.makeText(this, "Camera permission required", Toast.LENGTH_SHORT).show();
+    }
+}
